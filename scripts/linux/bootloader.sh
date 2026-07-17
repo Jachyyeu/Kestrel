@@ -25,6 +25,10 @@ set -o pipefail
 # Configuration
 # -----------------------------------------------------------------------------
 
+if grep -q "kestrel.testmode=1" /proc/cmdline 2>/dev/null; then
+    KESTREL_TEST_MODE=1
+fi
+
 # Sysroot where the Kinoite deployment was staged by bootstrap.sh.
 readonly SYSROOT="/mnt/sysroot"
 
@@ -55,6 +59,16 @@ fail() {
     exit 1
 }
 
+run_efibootmgr() {
+    if ! efibootmgr "$@"; then
+        if [[ "${KESTREL_TEST_MODE:-0}" == "1" ]]; then
+            log "WARNING: efibootmgr command failed in test mode (tolerated): efibootmgr $*"
+        else
+            fail "efibootmgr command failed: efibootmgr $*"
+        fi
+    fi
+}
+
 # Prints the 4-digit boot numbers of UEFI entries whose label contains the
 # supplied substring. Matching is case-insensitive. Each number is printed on
 # its own line.
@@ -62,7 +76,17 @@ boot_entry_numbers_by_label() {
     local pattern="$1"
     local line bootnum rest label
 
-    efibootmgr | while IFS= read -r line; do
+    local efiboot_list
+    if ! efiboot_list="$(efibootmgr 2>/dev/null)"; then
+        if [[ "${KESTREL_TEST_MODE:-0}" == "1" ]]; then
+            log "WARNING: efibootmgr failed to query entries in test mode (tolerated)"
+            return 0
+        else
+            fail "efibootmgr failed to query boot entries"
+        fi
+    fi
+
+    echo "${efiboot_list}" | while IFS= read -r line; do
         # Example line formats from efibootmgr:
         #   Boot0001* Fedora        HD(1,GPT,...)
         #   Boot0002  Windows Boot Manager  HD(1,GPT,...)
@@ -245,19 +269,6 @@ mount --bind /sys "${DEPLOYMENT_DIR}/sys"
 mount --bind /run "${DEPLOYMENT_DIR}/run"
 
 # -----------------------------------------------------------------------------
-# Append Windows Boot Manager to /boot/grub2/user.cfg
-# -----------------------------------------------------------------------------
-
-log "Writing Windows Boot Manager menu entry to /boot/grub2/user.cfg"
-mkdir -p "${SYSROOT}/boot/grub2"
-cat <<EOF >> "${SYSROOT}/boot/grub2/user.cfg"
-menuentry 'Windows Boot Manager' --class windows {
-    search --fs-uuid --no-floppy --set=root \$(blkid -s UUID -o value "${ESP_DEVICE}")
-    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
-}
-EOF
-
-# -----------------------------------------------------------------------------
 # Populate ESP with EFI bootloader files from the deployment
 # -----------------------------------------------------------------------------
 
@@ -297,6 +308,70 @@ cp "${UNINSTALLER_SRC}" "${RECOVERY_DEST}/${UNINSTALLER_NAME}"
 chmod +x "${RECOVERY_DEST}/${UNINSTALLER_NAME}"
 log "Recovery uninstaller installed"
 
+# Configure serial console redirect in loader entries so the installed OS
+# boots to serial console during boot verification.
+log "Configuring serial console redirect in loader entries"
+if ls "${SYSROOT}/boot/loader/entries/"*.conf >/dev/null 2>&1; then
+    sed -i '/^options / s/$/ console=tty0 console=ttyS0/' "${SYSROOT}/boot/loader/entries/"*.conf
+    log "Serial console redirect configured"
+else
+    log "No loader entries found to configure serial redirect"
+fi
+
+# -----------------------------------------------------------------------------
+# Write the static GRUB menuentries to the ESP
+# -----------------------------------------------------------------------------
+# [PRODUCT] Ubuntu/openSUSE @-layout pattern. This replaces the former
+# configfile/blscfg stub chain: GRUB's $root stays on the top-level Btrfs
+# device (set by search --fs-uuid), and only the linux/initrd paths gain the
+# /@/boot prefix because the BLS paths are relative to a separate /boot
+# partition that does not exist in this layout. The initramfs locates and
+# mounts the deployment via the added root=UUID + rootflags=subvol=@; the
+# remaining kernel options are taken from the deployed BLS entry verbatim
+# (including the serial redirect appended above).
+log "Generating static GRUB menuentries from deployed BLS entry"
+
+BLS_CONF="$(ls "${SYSROOT}"/boot/loader/entries/*.conf 2>/dev/null | head -n 1)"
+if [[ -z "${BLS_CONF}" ]]; then
+    fail "No BLS entry found under ${SYSROOT}/boot/loader/entries."
+fi
+
+BLS_LINUX="$(awk '/^linux /{print $2; exit}' "${BLS_CONF}")"
+BLS_INITRD="$(awk '/^initrd /{print $2; exit}' "${BLS_CONF}")"
+BLS_OPTIONS="$(sed -n 's/^options //p' "${BLS_CONF}" | head -n 1)"
+
+if [[ -z "${BLS_LINUX}" ]] || [[ -z "${BLS_INITRD}" ]] || [[ -z "${BLS_OPTIONS}" ]]; then
+    fail "BLS entry ${BLS_CONF} is missing linux/initrd/options lines."
+fi
+log "Using BLS entry: ${BLS_CONF}"
+
+ROOT_UUID="$(blkid -s UUID -o value "${PART_DEVICE}")"
+ESP_UUID="$(blkid -s UUID -o value "${ESP_DEVICE}")"
+
+mkdir -p "${SYSROOT}/boot/efi/EFI/fedora"
+mkdir -p "${SYSROOT}/boot/efi/EFI/BOOT"
+cat <<EOF > "${SYSROOT}/boot/efi/EFI/fedora/grub.cfg"
+insmod part_gpt
+insmod btrfs
+insmod fat
+
+set timeout=5
+set default=0
+
+menuentry "Kestrel (Fedora Kinoite)" {
+    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
+    linux /@/boot${BLS_LINUX} root=UUID=${ROOT_UUID} rootflags=subvol=@ ${BLS_OPTIONS}
+    initrd /@/boot${BLS_INITRD}
+}
+
+menuentry "Windows Boot Manager" {
+    search --no-floppy --fs-uuid --set=root ${ESP_UUID}
+    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+}
+EOF
+cp "${SYSROOT}/boot/efi/EFI/fedora/grub.cfg" "${SYSROOT}/boot/efi/EFI/BOOT/grub.cfg"
+log "Static GRUB configuration written to ESP"
+
 # -----------------------------------------------------------------------------
 # Register Kestrel with the UEFI firmware
 # -----------------------------------------------------------------------------
@@ -308,15 +383,15 @@ log "Registering '${KESTREL_BOOT_LABEL}' UEFI boot entry"
 while read -r bootnum; do
     if [[ -n "${bootnum}" ]]; then
         log "  removing existing Kestrel boot entry ${bootnum}"
-        efibootmgr -b "${bootnum}" -B || true
+        run_efibootmgr -b "${bootnum}" -B
     fi
 done < <(boot_entry_numbers_by_label "Kestrel")
 
 # Create the new entry. The path uses UEFI-style backslashes.
-efibootmgr -c \
+run_efibootmgr -c \
     -d "${TARGET_DISK}" \
     -p "${ESP_NUM}" \
     -L "${KESTREL_BOOT_LABEL}" \
-    -l '\\EFI\\fedora\\shimx64.efi' || true
+    -l '\\EFI\\fedora\\shimx64.efi'
 
 log "Bootloader configuration complete"
