@@ -23,6 +23,7 @@ OVMF_VARS.fd
 *.ppm
 *.sock
 install-config.json
+vars_target.fd
 
 # Editor directories and files
 .vscode/*

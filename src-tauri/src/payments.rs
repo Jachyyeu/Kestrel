@@ -10,6 +10,18 @@ fn price_id_for_pack(pack: &str) -> Option<&'static str> {
     }
 }
 
+const SUCCESS_URL: &str = "https://your-domain.com/success.html";
+const CANCEL_URL: &str = "https://your-domain.com/cancel.html";
+
+/// Stripe Checkout session data handed back to the frontend.
+/// The browser is sent to `url`; the frontend polls the worker
+/// with `session_id` to confirm payment.
+#[derive(serde::Serialize)]
+pub struct CheckoutSessionInfo {
+    pub url: String,
+    pub session_id: String,
+}
+
 /**
  * Creates a Stripe Checkout Session for the requested premium pack.
  *
@@ -18,10 +30,11 @@ fn price_id_for_pack(pack: &str) -> Option<&'static str> {
  * returned so the frontend flow can still be tested without a live Stripe
  * account.
  *
- * Returns the hosted checkout URL on success, or an error string on failure.
+ * Returns the hosted checkout URL and session ID on success, or an error
+ * string on failure.
  */
 #[tauri::command]
-pub async fn generate_stripe_session(pack: String) -> Result<String, String> {
+pub async fn generate_stripe_session(pack: String) -> Result<CheckoutSessionInfo, String> {
     let price_id = price_id_for_pack(&pack)
         .ok_or_else(|| format!("Pack '{pack}' does not have an associated Stripe price"))?;
 
@@ -34,9 +47,12 @@ pub async fn generate_stripe_session(pack: String) -> Result<String, String> {
                 "STRIPE_SECRET_KEY is not set; returning dummy checkout URL for pack {}",
                 pack
             );
-            return Ok(format!(
-                "https://dashboard.stripe.com/test/payments/simulate?pack={pack}"
-            ));
+            return Ok(CheckoutSessionInfo {
+                url: format!(
+                    "https://dashboard.stripe.com/test/payments/simulate?pack={pack}"
+                ),
+                session_id: format!("dev_session_{pack}"),
+            });
         }
     };
 
@@ -51,14 +67,17 @@ pub async fn generate_stripe_session(pack: String) -> Result<String, String> {
     let mut params = stripe::CreateCheckoutSession::new();
     params.mode = Some(stripe::CheckoutSessionMode::Payment);
     params.line_items = Some(line_items);
-    params.success_url = Some("https://example.com/success");
-    params.cancel_url = Some("https://example.com/cancel");
+    params.success_url = Some(SUCCESS_URL);
+    params.cancel_url = Some(CANCEL_URL);
 
     let session = stripe::CheckoutSession::create(&client, params)
         .await
         .map_err(|e| format!("Stripe checkout session creation failed: {e}"))?;
 
-    session
+    let url = session
         .url
-        .ok_or_else(|| "Stripe did not return a checkout URL".to_string())
+        .ok_or_else(|| "Stripe did not return a checkout URL".to_string())?;
+    let session_id = session.id.to_string();
+
+    Ok(CheckoutSessionInfo { url, session_id })
 }

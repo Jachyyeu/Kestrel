@@ -5,23 +5,32 @@ import { useInstall } from "../context/InstallContext";
 
 type CheckoutStatus = "shrinking" | "checking" | "ready" | "error" | "finalizing";
 
+interface CheckoutSession {
+  url: string;
+  session_id: string;
+}
+
+const VERIFY_ENDPOINT = "https://your-worker.your-domain.workers.dev";
+
 /**
  * View 5: Disk shrink, optional premium checkout, and installation readiness.
  *
  * On mount the C: drive is shrunk by the amount selected on the partition
  * slider. For the free software pack this immediately shows the ready state.
  * For premium packs a Stripe Checkout session is created, the returned URL is
- * opened in the default browser, and a simulated-payment button is provided to
- * unblock development until webhooks are wired in.
+ * opened in the default browser, and a "Verify purchase" button polls a tiny
+ * serverless endpoint (Cloudflare Worker / Netlify function) that checks the
+ * Stripe session status. No webhooks and no database are required.
  *
- * The final "Continue to Installation" / "Simulate Payment Success" action
- * invokes `finalize_and_stage`, which scrapes Wi-Fi credentials, detects the
+ * The final "Continue to Installation" / "Verify purchase" action invokes
+ * `finalize_and_stage`, which scrapes Wi-Fi credentials, detects the
  * GPU, updates the install config, configures the BCD boot entry, and reboots.
  */
 export default function CheckoutView() {
   const { state } = useInstall();
   const [status, setStatus] = useState<CheckoutStatus>("shrinking");
   const [error, setError] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -41,13 +50,14 @@ export default function CheckoutView() {
 
         if (state.softwarePack) {
           setStatus("checking");
-          const url = await invoke<string>("generate_stripe_session", {
+          const session = await invoke<CheckoutSession>("generate_stripe_session", {
             pack: state.softwarePack,
           });
           if (cancelled) return;
 
-          await open(url);
-          // The view stays in "checking" until the user simulates success.
+          setSessionId(session.session_id);
+          await open(session.url);
+          // The view stays in "checking" until the user verifies payment.
         } else {
           throw new Error("No software pack was selected.");
         }
@@ -83,6 +93,34 @@ export default function CheckoutView() {
     }
   }
 
+  /**
+   * Poll the serverless verification endpoint to confirm the Stripe Checkout
+   * session was paid. On success, proceed to final staging/reboot.
+   */
+  async function handleVerifyPurchase() {
+    if (!sessionId) return;
+
+    try {
+      const response = await fetch(
+        `${VERIFY_ENDPOINT}/?session_id=${encodeURIComponent(sessionId)}`
+      );
+      if (!response.ok) {
+        throw new Error(`Verification endpoint returned ${response.status}`);
+      }
+
+      const data = (await response.json()) as { paid?: boolean; status?: string };
+      if (data.paid) {
+        await handleFinalize();
+      } else {
+        setError(
+          `Payment status: ${data.status ?? "unpaid"}. Complete checkout in the browser, then try again.`,
+        );
+      }
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   if (status === "error") {
     return (
       <div className="flex h-full flex-col items-center justify-center px-12 text-center">
@@ -110,13 +148,19 @@ export default function CheckoutView() {
       <LoadingState
         message="Waiting for Payment Verification…"
         action={
-          <button
-            type="button"
-            onClick={handleFinalize}
-            className="mt-6 rounded-lg border border-zinc-700 bg-zinc-900 px-5 py-2 text-sm text-zinc-300 transition hover:border-zinc-500 hover:text-zinc-100"
-          >
-            Simulate Payment Success
-          </button>
+          <div className="mt-6 flex flex-col items-center gap-3">
+            <button
+              type="button"
+              onClick={handleVerifyPurchase}
+              disabled={!sessionId}
+              className="rounded-lg border border-zinc-700 bg-zinc-900 px-5 py-2 text-sm text-zinc-300 transition hover:border-zinc-500 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Verify purchase
+            </button>
+            {error && (
+              <p className="max-w-xs text-xs text-red-300">{error}</p>
+            )}
+          </div>
         }
       />
     );
