@@ -4,6 +4,7 @@ import InstallTypeView from "./views/InstallTypeView";
 import SoftwarePackView from "./views/SoftwarePackView";
 import CredentialsView from "./views/CredentialsView";
 import PartitionView from "./views/PartitionView";
+import DownloadView from "./views/DownloadView";
 import CheckoutView from "./views/CheckoutView";
 
 /**
@@ -30,7 +31,10 @@ function App() {
             {/* Step 4: allocate disk space and trigger pre-flight. */}
             <Route path="/partition" element={<PartitionView />} />
 
-            {/* Step 5: disk shrink, payment, and final ready state. */}
+            {/* Step 5: download the ~4 GB Linux Live ISO payload. */}
+            <Route path="/download" element={<DownloadView />} />
+
+            {/* Step 6: disk shrink, payment, and final ready state. */}
             <Route path="/checkout" element={<CheckoutView />} />
 
             {/* Defensive fallback so an unknown route lands back at the start. */}

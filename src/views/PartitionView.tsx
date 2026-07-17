@@ -31,9 +31,9 @@ export default function PartitionView() {
 
     try {
       await invoke("run_preflight_checks", { payload: state });
-      // Pre-flight passed and the install payload is saved. Move to the
-      // disk-shrink / checkout orchestration screen.
-      navigate("/checkout");
+      // Pre-flight passed and the install payload is saved. Move on to the
+      // payload download, then the disk-shrink / checkout orchestration.
+      navigate("/download");
     } catch (err) {
       // Tauri returns command errors as strings (or objects in some runtimes).
       setError(String(err));
