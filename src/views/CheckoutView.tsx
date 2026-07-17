@@ -10,7 +10,7 @@ interface CheckoutSession {
   session_id: string;
 }
 
-const VERIFY_ENDPOINT = "https://your-worker.your-domain.workers.dev";
+const VERIFY_ENDPOINT = "https://kestrel-verify.your-account.workers.dev";
 
 /**
  * View 5: Disk shrink, optional premium checkout, and installation readiness.
