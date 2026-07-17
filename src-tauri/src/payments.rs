@@ -1,14 +1,15 @@
-/// Maps the software pack identifier to a Stripe price ID.
-/// These are placeholder values. Replace them with real Stripe price IDs
-/// before enabling live payments.
-fn price_id_for_pack(pack: &str) -> Option<&'static str> {
+/// Maps the software pack identifier to its Stripe Product ID and price.
+/// All premium packs are currently priced at 499 USD cents ($4.99).
+fn product_details_for_pack(pack: &str) -> Option<(&'static str, i64)> {
     match pack {
-        "gaming" => Some("price_dummy_gaming_pack"),
-        "creativity" => Some("price_dummy_creativity_pack"),
-        "privacy" => Some("price_dummy_privacy_pack"),
+        "gaming" => Some(("prod_Uu65b1YHVoplOE", 499)),
+        "creativity" => Some(("prod_Uu662OgZfiuEBT", 499)),
+        "privacy" => Some(("prod_Uu67PkcIWMJE72", 499)),
         _ => None,
     }
 }
+
+const CURRENCY: stripe::Currency = stripe::Currency::USD;
 
 const SUCCESS_URL: &str = "https://your-domain.com/success.html";
 const CANCEL_URL: &str = "https://your-domain.com/cancel.html";
@@ -35,8 +36,8 @@ pub struct CheckoutSessionInfo {
  */
 #[tauri::command]
 pub async fn generate_stripe_session(pack: String) -> Result<CheckoutSessionInfo, String> {
-    let price_id = price_id_for_pack(&pack)
-        .ok_or_else(|| format!("Pack '{pack}' does not have an associated Stripe price"))?;
+    let (product_id, unit_amount_cents) = product_details_for_pack(&pack)
+        .ok_or_else(|| format!("Pack '{pack}' does not have an associated Stripe product"))?;
 
     // Development fallback: if no Stripe key is configured, return a fake URL
     // so the browser-opening flow can still be exercised.
@@ -59,7 +60,12 @@ pub async fn generate_stripe_session(pack: String) -> Result<CheckoutSessionInfo
     let client = stripe::Client::new(secret_key);
 
     let line_items = vec![stripe::CreateCheckoutSessionLineItems {
-        price: Some(price_id.to_string()),
+        price_data: Some(stripe::CreateCheckoutSessionLineItemsPriceData {
+            currency: CURRENCY,
+            product: Some(product_id.to_string()),
+            unit_amount: Some(unit_amount_cents),
+            ..Default::default()
+        }),
         quantity: Some(1),
         ..Default::default()
     }];
