@@ -11,8 +11,8 @@ fn product_details_for_pack(pack: &str) -> Option<(&'static str, i64)> {
 
 const CURRENCY: stripe::Currency = stripe::Currency::USD;
 
-const SUCCESS_URL: &str = "https://kestrel-app.netlify.app/success.html";
-const CANCEL_URL: &str = "https://kestrel-app.netlify.app/cancel.html";
+const SUCCESS_URL: &str = "https://kestrel-os.netlify.app/success.html";
+const CANCEL_URL: &str = "https://kestrel-os.netlify.app/cancel.html";
 
 /// Stripe Checkout session data handed back to the frontend.
 /// The browser is sent to `url`; the frontend polls the worker
