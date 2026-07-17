@@ -1,0 +1,14 @@
+[Unit]
+Description=Kestrel Installer Orchestrator
+After=multi-user.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/kestrel/live-bridge.sh
+StandardOutput=journal+console
+StandardError=journal+console
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

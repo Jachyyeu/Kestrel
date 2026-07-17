@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Kestrel First Boot Setup
+Comment=One-time Kestrel system setup that runs on first login
+Exec=/home/@USERNAME@/.config/kestrel/first-boot.sh
+Type=Application
+Terminal=false
+Icon=system-software-install
+X-GNOME-Autostart-enabled=true
+Hidden=false
+NoDisplay=false
