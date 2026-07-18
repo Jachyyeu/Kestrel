@@ -61,4 +61,9 @@ sgdisk -p "${LOOPDEV}"
 qemu-img convert -f raw -O qcow2 "${RAW_IMG}" "${QCOW_IMG}"
 rm -f "${RAW_IMG}"
 
+# Ensure the calling user can access the fixture even when created via sudo.
+if [[ -n "${SUDO_USER:-}" ]]; then
+    chown "${SUDO_USER}:" "${QCOW_IMG}"
+fi
+
 echo "Created ${QCOW_IMG}"
