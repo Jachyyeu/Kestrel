@@ -37,16 +37,37 @@ pub fn shrink_c_drive(allocate_gb: u64) -> Result<(), String> {
 $ErrorActionPreference = 'Stop'
 $allocateBytes = [int64]{allocate_gb} * 1GB
 $minResidualBytes = [int64]{min_residual} * 1GB
-$partition = Get-Partition -DriveLetter C
-$currentSize = $partition.Size
+$suspendedBitLocker = $false
 
-if ($allocateBytes + $minResidualBytes -ge $currentSize) {{
-    $currentGB = [math]::Round($currentSize / 1GB, 2)
-    throw "Cannot allocate {allocate_gb} GB: only $currentGB GB available and {min_residual} GB must remain."
+try {{
+    # BitLocker must be suspended before resizing an encrypted volume.
+    $bl = Get-BitLockerVolume -MountPoint C: -ErrorAction SilentlyContinue
+    if ($bl -and $bl.ProtectionStatus -eq 1) {{
+        Suspend-BitLocker -MountPoint C: -RebootCount 0
+        $suspendedBitLocker = $true
+    }}
+
+    $partition = Get-Partition -DriveLetter C
+    $currentSize = $partition.Size
+
+    if ($allocateBytes + $minResidualBytes -ge $currentSize) {{
+        $currentGB = [math]::Round($currentSize / 1GB, 2)
+        throw "Cannot allocate {allocate_gb} GB: only $currentGB GB available and {min_residual} GB must remain."
+    }}
+
+    $newSize = $currentSize - $allocateBytes
+    Resize-Partition -DriveLetter C -Size $newSize
+
+    if ($suspendedBitLocker) {{
+        Resume-BitLocker -MountPoint C:
+    }}
+}} catch {{
+    # Always try to re-enable BitLocker if we suspended it, even on failure.
+    if ($suspendedBitLocker) {{
+        Resume-BitLocker -MountPoint C: -ErrorAction SilentlyContinue
+    }}
+    throw
 }}
-
-$newSize = $currentSize - $allocateBytes
-Resize-Partition -DriveLetter C -Size $newSize
 "#,
         min_residual = MIN_RESIDUAL_GB
     );
