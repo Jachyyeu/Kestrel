@@ -130,36 +130,43 @@ if [[ -z "${TARGET_DISK}" ]]; then
 fi
 
 # -----------------------------------------------------------------------------
+# Log the full partition table before any changes
+# -----------------------------------------------------------------------------
+
+log "Current partition table on ${TARGET_DISK}:"
+sgdisk -p "${TARGET_DISK}" | while IFS= read -r line; do
+    log "  ${line}"
+done
+lsblk -f "${TARGET_DISK}" | while IFS= read -r line; do
+    log "  ${line}"
+done
+
+# -----------------------------------------------------------------------------
 # Locate and validate critical partitions
 # -----------------------------------------------------------------------------
 
 ESP_NUM="$(sgdisk -p "${TARGET_DISK}" | awk '/EF00/ {print $1; exit}')"
-NTFS_NUM="$(lsblk -rno NAME,FSTYPE "${TARGET_DISK}" | awk '$2 == "ntfs" {print $1; exit}')"
-
 if [[ -z "${ESP_NUM}" ]]; then
     fail "Could not locate the EFI System Partition. Aborting."
 fi
-
 log "EFI System Partition identified as ${TARGET_DISK} partition ${ESP_NUM}"
-log "Windows NTFS partition identified as /dev/${NTFS_NUM}"
 
-# -----------------------------------------------------------------------------
-# Inspect unallocated space
-# -----------------------------------------------------------------------------
-
-log "Inspecting unallocated space on ${TARGET_DISK}"
-
-FREE_INFO="$(sgdisk -F "${TARGET_DISK}" 2>/dev/null || true)"
-if [[ -z "${FREE_INFO}" ]]; then
-    fail "No free space found on ${TARGET_DISK}. Did the Windows shrink step run?"
+# The Windows C: drive is assumed to be the largest NTFS partition on the disk.
+# This matches real Windows layouts where the main OS volume dwarfs the WinRE
+# recovery partition and any other NTFS volumes.
+CANDIDATES="$(lsblk -rbo NAME,FSTYPE,SIZE "${TARGET_DISK}" | awk '$2 == "ntfs" {print $1 " " $3}')"
+if [[ -z "${CANDIDATES}" ]]; then
+    fail "Could not locate any NTFS partition on ${TARGET_DISK}. Aborting."
 fi
 
-log "  ${FREE_INFO}"
-
-# sgdisk -F reports the largest contiguous free region. We require it to be
-# at least MIN_FREE_GIB. The size string contains "GiB" or "TiB" etc.
-# A strict parse is overkill here; the subsequent partition creation will fail
-# safely if the region is too small.
+C_ENTRY="$(echo "${CANDIDATES}" | sort -k2 -n | tail -n 1)"
+C_NAME="$(echo "${C_ENTRY}" | awk '{print $1}')"
+C_NUM="$(echo "${C_NAME}" | sed 's/.*[^0-9]//')"
+C_SIZE_BYTES="$(echo "${C_ENTRY}" | awk '{print $2}')"
+if [[ -z "${C_NUM}" ]]; then
+    fail "Could not determine the Windows C: drive partition number. Aborting."
+fi
+log "Windows C: partition identified as ${TARGET_DISK} partition ${C_NUM} (${C_SIZE_BYTES} bytes)"
 
 # -----------------------------------------------------------------------------
 # Remove any stale Kestrel partition from a previous attempt
@@ -176,19 +183,50 @@ if [[ -n "${EXISTING_KESTREL_NUM}" ]]; then
 fi
 
 # -----------------------------------------------------------------------------
+# Inspect unallocated space adjacent to the Windows C: drive
+# -----------------------------------------------------------------------------
+#
+# Real Windows 11 layouts place the unallocated region between the C: drive and
+# the small WinRE recovery partition. We deliberately key on the gap immediately
+# after C: rather than the largest or last free region.
+
+log "Inspecting unallocated space adjacent to the Windows C: drive"
+
+C_END_SECTOR="$(sgdisk -i "${C_NUM}" "${TARGET_DISK}" | awk '/Last sector/{print $3}')"
+if [[ -z "${C_END_SECTOR}" ]]; then
+    fail "Could not read the end sector of the Windows C: drive."
+fi
+
+NEXT_NUM="$(sgdisk -p "${TARGET_DISK}" | awk -v cnum="${C_NUM}" '
+    NR > 5 && $1 ~ /^[0-9]+$/ && $1 > cnum { print $1; exit }
+')"
+
+if [[ -n "${NEXT_NUM}" ]]; then
+    FREE_END_SECTOR="$(sgdisk -i "${NEXT_NUM}" "${TARGET_DISK}" | awk '/First sector/{print $3}')"
+else
+    FREE_END_SECTOR="$(sgdisk -E "${TARGET_DISK}")"
+fi
+
+FREE_START_SECTOR=$((C_END_SECTOR + 1))
+
+log "  C: drive ends at sector ${C_END_SECTOR}; next region starts at sector ${FREE_END_SECTOR}"
+
+if [[ "${FREE_START_SECTOR}" -ge "${FREE_END_SECTOR}" ]]; then
+    fail "No unallocated space found immediately after the Windows C: drive. Did the shrink step run?"
+fi
+
+# -----------------------------------------------------------------------------
 # Create the new Linux partition
 # -----------------------------------------------------------------------------
 #
 # sgdisk flags:
-#   -n 0:0:0    Create a new partition using the next available partition
-#               number, starting at the beginning of the largest free space
-#               region and ending at the end of that region.
-#   -t 0:8300   Set the partition type to Linux filesystem (8300).
-#   -c 0:NAME   Set the partition name so we can identify it later.
+#   -n 0:${start}:${end}  Create a new partition in the identified gap.
+#   -t 0:8300            Set the partition type to Linux filesystem (8300).
+#   -c 0:NAME            Set the partition name so we can identify it later.
 
-log "Creating new Linux partition in the unallocated space"
+log "Creating new Kestrel partition in the gap after C: (sectors ${FREE_START_SECTOR}-${FREE_END_SECTOR})"
 
-sgdisk -n "0:0:0" -t "0:8300" -c "0:${KESTREL_PARTNAME}" "${TARGET_DISK}"
+sgdisk -n "0:${FREE_START_SECTOR}:${FREE_END_SECTOR}" -t "0:8300" -c "0:${KESTREL_PARTNAME}" "${TARGET_DISK}"
 partprobe "${TARGET_DISK}"
 
 # Retrieve the partition number from the freshly written partition table.
