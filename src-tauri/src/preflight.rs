@@ -40,6 +40,10 @@ struct PsSummary {
     protection_status: i32,
     #[serde(rename = "secureBoot")]
     secure_boot: Option<bool>,
+    #[serde(rename = "diskCount")]
+    disk_count: u32,
+    #[serde(rename = "partitionStyle")]
+    partition_style: String,
     errors: Vec<String>,
 }
 
@@ -58,6 +62,8 @@ $result = @{
     cpuName = ""
     protectionStatus = -1
     secureBoot = $null
+    diskCount = 0
+    partitionStyle = ""
     errors = @()
 }
 
@@ -97,6 +103,23 @@ try {
         $result.secureBoot = $null
         $result.errors += ("secureboot:" + $_.Exception.Message)
     }
+}
+
+try {
+    $physical = Get-PhysicalDisk
+    $result.diskCount = $physical.Count
+    if ($result.diskCount -gt 1) {
+        $result.errors += ("multi-disk: " + $result.diskCount + " physical disks detected")
+    }
+
+    $cPartition = Get-Partition -DriveLetter C
+    $cDisk = Get-Disk -Number $cPartition.DiskNumber
+    $result.partitionStyle = $cDisk.PartitionStyle
+    if ($result.partitionStyle -ne 'GPT') {
+        $result.errors += ("partition-layout: C: drive is on a " + $result.partitionStyle + " disk; GPT is required")
+    }
+} catch {
+    $result.errors += ("partition-layout:" + $_.Exception.Message)
 }
 
 $result | ConvertTo-Json -Compress
@@ -157,21 +180,49 @@ pub fn run_preflight_checks(payload: InstallState) -> Result<(), String> {
         ));
     }
 
+    // Fail-safe gates: any unreadable WMI value or configuration we do not
+    // explicitly recognize must refuse rather than proceed.
+    if summary.total_ram_gb == 0.0 || summary.cpu_name.trim().is_empty() {
+        return Err(
+            "System information could not be read (WMI/CIM). This configuration is not supported yet."
+                .to_string(),
+        );
+    }
+
+    if summary.protection_status == -1 {
+        return Err(
+            "BitLocker state could not be determined. This configuration is not supported yet."
+                .to_string(),
+        );
+    }
+
+    if summary.secure_boot.is_none() {
+        return Err(
+            "Secure Boot status could not be determined. This configuration is not supported yet."
+                .to_string(),
+        );
+    }
+
+    if !summary.errors.is_empty() {
+        return Err(format!(
+            "Unsupported configuration detected: {}. This configuration is not supported yet.",
+            summary.errors.join("; ")
+        ));
+    }
+
     // Print a summary for the developer console. The password is intentionally
     // not logged here.
     println!(
-        "Pre-flight summary — Free space: {:.2} GB | RAM: {:.2} GB | CPU: {} | BitLocker: {} ({}) | Secure Boot: {}",
+        "Pre-flight summary — Free space: {:.2} GB | RAM: {:.2} GB | CPU: {} | BitLocker: {} ({}) | Secure Boot: {} | Disks: {} | Partition style: {}",
         summary.free_space_gb,
         summary.total_ram_gb,
         summary.cpu_name,
         summary.protection_status,
         bitlocker_description(summary.protection_status),
-        secure_boot_description(summary.secure_boot)
+        secure_boot_description(summary.secure_boot),
+        summary.disk_count,
+        summary.partition_style
     );
-
-    if !summary.errors.is_empty() {
-        println!("Pre-flight non-fatal warnings: {:?}", summary.errors);
-    }
 
     // Serialize payload and write to %TEMP%\install-config.json.
     // NOTE: The password is currently stored in plaintext. This is acceptable
