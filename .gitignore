@@ -35,3 +35,4 @@ vars_target.fd
 *.njsproj
 *.sln
 *.sw?
+test-env/
