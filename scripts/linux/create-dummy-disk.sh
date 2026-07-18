@@ -14,7 +14,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 RAW_IMG="${REPO_ROOT}/dummy_target.raw"
 QCOW_IMG="${REPO_ROOT}/dummy_target.img"
 
-SIZE_GIB=22
+SIZE_GIB=50
 
 if [[ "${EUID}" -ne 0 ]]; then
     echo "This script must run as root (uses loop devices)." >&2
