@@ -13,7 +13,7 @@ use std::process::Command;
  *
  * Staging partition layout (label KESTREL, FAT32 — readable by GRUB, the
  * boot initramfs, and the live environment; NTFS would not be):
- *   /EFI/BOOT/*        signed shim + GRUB from the ISO + our grub.cfg
+ *   /EFI/BOOT/        signed shim + GRUB from the ISO + our grub.cfg
  *   /boot/vmlinuz0     live kernel (Fedora-signed)
  *   /boot/initrd.img   live initramfs + appended Kestrel autorun archive
  *   /LiveOS/squashfs.img  the live system image
