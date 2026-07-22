@@ -1,22 +1,16 @@
-use crate::{hardware, wifi};
+use crate::{hardware, stage, wifi};
 use serde_json::{json, Value};
 use std::process::Command;
 
 /**
- * Finalize the install configuration and hand the machine off to the Linux
- * staging environment on reboot.
+ * Finalize the install configuration, build the staging partition, and hand
+ * the machine off to the staged Fedora installer on reboot.
  *
- * This command:
- * 1. Scrapes the current Wi-Fi credentials.
- * 2. Detects the primary GPU vendor.
- * 3. Reads the existing `install-config.json` from the temp directory and
- *    appends `wifiSSID`, `wifiPassword`, and `gpuVendor`.
- * 4. Writes the updated config back to disk.
- * 5. Configures the Windows BCD for a one-time boot into the staging EFI file
- *    and reboots.
+ * Flow: scrape wifi + GPU -> merge into install-config.json -> build the
+ * staging partition from the downloaded ISO (stage.rs) -> BCD one-time boot
+ * entry pointing at the signed shim on the staging partition -> reboot.
  *
- * In debug builds the BCD/shutdown steps are skipped and a message is printed
- * to the console so development machines do not reboot unexpectedly.
+ * In debug builds the BCD/reboot steps are intercepted.
  */
 #[tauri::command]
 pub fn finalize_and_stage() -> Result<(), String> {
@@ -24,10 +18,7 @@ pub fn finalize_and_stage() -> Result<(), String> {
     let (ssid, password) = wifi::scrape_wifi_credentials()?;
     let gpu_vendor = hardware::detect_gpu()?;
 
-    println!(
-        "Collected staging data — SSID: {:?}, GPU: {}",
-        ssid, gpu_vendor
-    );
+    println!("Collected staging data — SSID: {:?}, GPU: {}", ssid, gpu_vendor);
 
     // 2. Merge into the existing install config.
     let config_path = std::env::temp_dir().join("install-config.json");
@@ -48,32 +39,27 @@ pub fn finalize_and_stage() -> Result<(), String> {
 
     let updated_json = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("Failed to serialize updated config: {e}"))?;
-
     std::fs::write(&config_path, updated_json)
         .map_err(|e| format!("Failed to write {}: {e}", config_path.display()))?;
 
-    println!("Finalized config written to {}", config_path.display());
+    // 3. Build the staging partition from the downloaded payload.
+    let iso_path = std::env::temp_dir().join("kestrel-installer.iso");
+    let staging_letter = stage::prepare_staging(&iso_path, &config_path)?;
 
-    // 3. BCD hand-off and reboot (skipped in debug builds).
-    stage_bcd_reboot()
+    // 4. BCD hand-off and reboot (intercepted in debug builds).
+    stage_bcd_reboot(&staging_letter)
 }
 
 /**
- * Configure a one-time boot entry pointing to the staging EFI file and reboot.
- *
- * In debug builds this function prints an interception message and returns
- * immediately. In release builds it performs the actual `bcdedit` and
- * `shutdown` calls.
+ * Configure a one-time boot entry pointing at the signed shim on the
+ * staging partition, then reboot. Debug builds print and return instead.
  */
-fn stage_bcd_reboot() -> Result<(), String> {
+fn stage_bcd_reboot(staging_letter: &str) -> Result<(), String> {
     if cfg!(debug_assertions) {
-        println!(
-            "DEBUG BUILD: BCD handoff and reboot intercepted to protect the development machine."
-        );
+        println!("DEBUG BUILD: staging prepared; BCD handoff and reboot intercepted.");
         return Ok(());
     }
 
-    // Copy the current Windows boot entry.
     let copy_output = Command::new("bcdedit")
         .args(["/copy", "{current}", "/d", "Kestrel Linux Staging"])
         .output()
@@ -88,17 +74,16 @@ fn stage_bcd_reboot() -> Result<(), String> {
     let guid = parse_guid(&copy_stdout)?;
     println!("Created staging BCD entry {}", guid);
 
-    // Point the new entry at the staging UEFI file on C:.
-    run_bcdedit(&["/set", &guid, "device", "partition=C:"])?;
-    run_bcdedit(&["/set", &guid, "path", "\\kestrel-stage\\bootx64.efi"])?;
+    run_bcdedit(&["/set", &guid, "device", &format!("partition={staging_letter}:")])?;
+    run_bcdedit(&["/set", &guid, "path", "\\EFI\\BOOT\\BOOTX64.EFI"])?;
     run_bcdedit(&["/set", &guid, "description", "Kestrel Linux Staging"])?;
-
-    // Set it as the one-time boot sequence.
     run_bcdedit(&["/bootsequence", &guid])?;
+
+    // The BCD entry has resolved the partition; drop the temporary letter.
+    stage::remove_drive_letter();
 
     println!("Staging boot sequence configured; rebooting now.");
 
-    // Immediate reboot.
     Command::new("shutdown")
         .args(["/r", "/t", "0"])
         .spawn()
@@ -107,13 +92,11 @@ fn stage_bcd_reboot() -> Result<(), String> {
     Ok(())
 }
 
-/** Run a single bcdedit command and surface any error. */
 fn run_bcdedit(args: &[&str]) -> Result<(), String> {
     let output = Command::new("bcdedit")
         .args(args)
         .output()
         .map_err(|e| format!("Failed to run bcdedit {:?}: {e}", args))?;
-
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("bcdedit {:?} failed: {stderr}", args));
@@ -121,13 +104,8 @@ fn run_bcdedit(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/** Extract `{GUID}` from bcdedit's "entry was successfully copied" output. */
 fn parse_guid(output: &str) -> Result<String, String> {
-    let start = output
-        .find('{')
-        .ok_or("GUID start not found in bcdedit output")?;
-    let end = output
-        .find('}')
-        .ok_or("GUID end not found in bcdedit output")?;
+    let start = output.find('{').ok_or("GUID start not found in bcdedit output")?;
+    let end = output.find('}').ok_or("GUID end not found in bcdedit output")?;
     Ok(output[start..=end].to_string())
 }

@@ -3,6 +3,7 @@ mod download;
 mod hardware;
 mod payments;
 mod preflight;
+mod stage;
 mod staging;
 mod wifi;
 

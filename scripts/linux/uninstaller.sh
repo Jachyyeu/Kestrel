@@ -253,6 +253,26 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# Remove the Kestrel staging partition (FAT32, label "KESTREL") if present.
+# It lives at the end of the gap created by the C: shrink.
+# -----------------------------------------------------------------------------
+
+STAGING_PART="$(lsblk -rno NAME,FSTYPE,LABEL | awk '$2 == "vfat" && $3 == "KESTREL" {print "/dev/" $1; exit}')"
+if [[ -n "${STAGING_PART}" ]]; then
+    log "Removing Kestrel staging partition ${STAGING_PART}"
+    STAGING_DISK="$(lsblk -rno PKNAME "${STAGING_PART}")"
+    STAGING_NUM="$(echo "${STAGING_PART}" | sed 's/.*[^0-9]//')"
+    if [[ -n "${STAGING_DISK}" && -n "${STAGING_NUM}" ]]; then
+        sgdisk -d "${STAGING_NUM}" "/dev/${STAGING_DISK}"
+        partprobe "/dev/${STAGING_DISK}"
+    else
+        log "WARNING: could not resolve staging partition parent; leaving it in place"
+    fi
+else
+    log "No Kestrel staging partition found (already removed or never created)"
+fi
+
+# -----------------------------------------------------------------------------
 # Post-removal instructions for the user
 # -----------------------------------------------------------------------------
 

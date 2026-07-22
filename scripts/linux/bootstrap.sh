@@ -26,7 +26,7 @@ readonly OS_NAME="fedora"
 
 # Fedora version and architecture to deploy. Adjust the version to match the
 # Kinoite ref you want to install.
-readonly FEDORA_VERSION="41"
+readonly FEDORA_VERSION="44"
 readonly FEDORA_ARCH="$(uname -m)"
 readonly OSTREE_REF="fedora/${FEDORA_VERSION}/${FEDORA_ARCH}/kinoite"
 

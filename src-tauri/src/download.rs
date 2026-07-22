@@ -1,34 +1,31 @@
 use futures_util::StreamExt;
+use std::process::Command;
 use tauri::Emitter;
 use tokio::io::AsyncWriteExt;
 
 /**
- * Production URL of the ~4 GB Linux Live ISO payload.
+ * Fedora 44 KDE Desktop Live ISO, served by Fedora's own mirror network
+ * (dl.fedoraproject.org redirects to a nearby mirror). Nothing for Kestrel
+ * to build or host. KDE spin chosen: same desktop stack as Kinoite and the
+ * broadest laptop driver coverage. Pinned respin (1.7) + pinned SHA256, so
+ * a silent mirror swap fails loudly instead of staging a corrupt image.
  *
- * Placeholder — point this at the real storage bucket before release, or
- * override it at compile time by setting the `KESTREL_PAYLOAD_URL`
- * environment variable when running `tauri build`.
+ * Override at compile time with KESTREL_PAYLOAD_URL (kept for future use).
  */
-const DEFAULT_PAYLOAD_URL: &str = "https://your-storage-bucket.com/kestrel-installer.iso";
+const DEFAULT_PAYLOAD_URL: &str =
+    "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/KDE/x86_64/iso/Fedora-KDE-Desktop-Live-44-1.7.x86_64.iso";
 
-/**
- * Resolve the payload URL. A compile-time `KESTREL_PAYLOAD_URL` environment
- * variable takes precedence; otherwise the default constant above is used.
- */
+/// SHA256 from Fedora-KDE-44-1.7-x86_64-CHECKSUM (PGP-signed by Fedora).
+const PAYLOAD_SHA256: &str =
+    "c8295961d4c41adbf785a31a17c21a971d3b7415fda72dcad0c11c49577bf03a";
+
 pub fn payload_url() -> &'static str {
     option_env!("KESTREL_PAYLOAD_URL").unwrap_or(DEFAULT_PAYLOAD_URL)
 }
 
 /**
- * Download the Linux Live ISO payload into the system temp directory.
- *
- * The response is streamed to disk in chunks so the multi-GB file never has
- * to fit in memory. Progress is reported to the frontend via
- * `payload-download-progress` events carrying
- * `{ downloaded: u64, total: u64 }` (`total` is 0 when the server does not
- * send a Content-Length).
- *
- * Returns the absolute path of the downloaded ISO on success.
+ * Download the Fedora Live ISO payload into the system temp directory,
+ * streaming to disk with progress events, then verify the SHA256.
  */
 #[tauri::command]
 pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
@@ -61,7 +58,6 @@ pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
             .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
         downloaded += chunk.len() as u64;
 
-        // Best-effort progress notification; a dropped receiver is not fatal.
         let _ = app.emit(
             "payload-download-progress",
             serde_json::json!({ "downloaded": downloaded, "total": total }),
@@ -72,10 +68,26 @@ pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
         .await
         .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
 
-    println!(
-        "Payload downloaded to {} ({} bytes)",
-        dest.display(),
-        downloaded
-    );
+    println!("Payload downloaded to {} ({} bytes)", dest.display(), downloaded);
+
+    // Integrity check: a corrupt image must never reach the staging step.
+    let hash_out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("(Get-FileHash -Algorithm SHA256 '{}').Hash", dest.display()),
+        ])
+        .output()
+        .map_err(|e| format!("Failed to hash payload: {e}"))?;
+    let actual = String::from_utf8_lossy(&hash_out.stdout)
+        .trim()
+        .to_lowercase();
+    if actual != PAYLOAD_SHA256 {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!(
+            "Payload checksum mismatch (got {actual}); deleted the file. Retry the download."
+        ));
+    }
+
     Ok(dest.to_string_lossy().into_owned())
 }
