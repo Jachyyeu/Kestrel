@@ -1,89 +1,61 @@
-/// Maps the software pack identifier to its Stripe Product ID and price.
-/// All premium packs are currently priced at 499 USD cents ($4.99).
-fn product_details_for_pack(pack: &str) -> Option<(&'static str, i64)> {
-    match pack {
-        "gaming" => Some(("prod_Uu65b1YHVoplOE", 499)),
-        "creativity" => Some(("prod_Uu662OgZfiuEBT", 499)),
-        "privacy" => Some(("prod_Uu67PkcIWMJE72", 499)),
-        _ => None,
-    }
-}
-
-const CURRENCY: stripe::Currency = stripe::Currency::USD;
-
-const SUCCESS_URL: &str = "https://kestrel-os.netlify.app/success.html";
-const CANCEL_URL: &str = "https://kestrel-os.netlify.app/cancel.html";
+/// The Cloudflare Worker that creates and verifies Stripe Checkout sessions.
+/// The Stripe secret key lives only on the Worker — never in the app.
+const WORKER_ENDPOINT: &str = "https://kestrel-verify.jachymjalovecky.workers.dev";
 
 /// Stripe Checkout session data handed back to the frontend.
-/// The browser is sent to `url`; the frontend polls the worker
-/// with `session_id` to confirm payment.
 #[derive(serde::Serialize)]
 pub struct CheckoutSessionInfo {
     pub url: String,
     pub session_id: String,
 }
 
+#[derive(serde::Deserialize)]
+struct WorkerSessionResponse {
+    url: String,
+    session_id: String,
+}
+
 /**
- * Creates a Stripe Checkout Session for the requested premium pack.
- *
- * The function reads the Stripe secret key from the `STRIPE_SECRET_KEY`
- * environment variable. If the variable is not set, a dummy development URL is
- * returned so the frontend flow can still be tested without a live Stripe
- * account.
- *
- * Returns the hosted checkout URL and session ID on success, or an error
- * string on failure.
+ * Asks the verification Worker to create a Stripe Checkout Session for the
+ * requested premium pack. The Worker holds the secret key, the pack-to-price
+ * mapping, and the success/cancel URLs, so switching Stripe test→live is a
+ * Worker-side change only.
  */
 #[tauri::command]
 pub async fn generate_stripe_session(pack: String) -> Result<CheckoutSessionInfo, String> {
-    let (product_id, unit_amount_cents) = product_details_for_pack(&pack)
-        .ok_or_else(|| format!("Pack '{pack}' does not have an associated Stripe product"))?;
+    match pack.as_str() {
+        "gaming" | "creativity" | "privacy" => {}
+        _ => return Err(format!("Unknown pack '{pack}'")),
+    }
 
-    // Development fallback: if no Stripe key is configured, return a fake URL
-    // so the browser-opening flow can still be exercised.
-    let secret_key = match std::env::var("STRIPE_SECRET_KEY") {
-        Ok(key) => key,
-        Err(_) => {
-            println!(
-                "STRIPE_SECRET_KEY is not set; returning dummy checkout URL for pack {}",
-                pack
-            );
-            return Ok(CheckoutSessionInfo {
-                url: format!(
-                    "https://dashboard.stripe.com/test/payments/simulate?pack={pack}"
-                ),
-                session_id: format!("dev_session_{pack}"),
-            });
-        }
-    };
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({ "pack": pack }).to_string();
 
-    let client = stripe::Client::new(secret_key);
-
-    let line_items = vec![stripe::CreateCheckoutSessionLineItems {
-        price_data: Some(stripe::CreateCheckoutSessionLineItemsPriceData {
-            currency: CURRENCY,
-            product: Some(product_id.to_string()),
-            unit_amount: Some(unit_amount_cents),
-            ..Default::default()
-        }),
-        quantity: Some(1),
-        ..Default::default()
-    }];
-
-    let mut params = stripe::CreateCheckoutSession::new();
-    params.mode = Some(stripe::CheckoutSessionMode::Payment);
-    params.line_items = Some(line_items);
-    params.success_url = Some(SUCCESS_URL);
-    params.cancel_url = Some(CANCEL_URL);
-
-    let session = stripe::CheckoutSession::create(&client, params)
+    let resp = client
+        .post(format!("{WORKER_ENDPOINT}/create-session"))
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
         .await
-        .map_err(|e| format!("Stripe checkout session creation failed: {e}"))?;
+        .map_err(|e| format!("Could not reach payment server: {e}"))?;
 
-    let url = session
-        .url
-        .ok_or_else(|| "Stripe did not return a checkout URL".to_string())?;
-    let session_id = session.id.to_string();
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Payment server rejected the request (HTTP {})",
+            resp.status()
+        ));
+    }
 
-    Ok(CheckoutSessionInfo { url, session_id })
+    // Read as text + serde_json so no extra reqwest "json" feature is needed.
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read payment server response: {e}"))?;
+    let info: WorkerSessionResponse = serde_json::from_str(&text)
+        .map_err(|e| format!("Bad response from payment server ({text}): {e}"))?;
+
+    Ok(CheckoutSessionInfo {
+        url: info.url,
+        session_id: info.session_id,
+    })
 }

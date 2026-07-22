@@ -5,11 +5,6 @@ use std::process::Command;
 const MIN_FREE_GB: f64 = 40.0;
 
 /// Mirrors the `InstallState` shape sent by the React frontend.
-///
-/// `install_type` and `software_pack` are optional because the frontend type
-/// allows `null`; by the time the wizard reaches the partition screen they
-/// should both be populated, but making them `Option` avoids a deserialization
-/// panic if the state is ever sent prematurely.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallState {
@@ -48,12 +43,16 @@ struct PsSummary {
 }
 
 /// Runs a single combined PowerShell script that gathers disk space, system
-/// specs, BitLocker status, and Secure Boot status.
+/// specs, BitLocker/Device-Encryption status, and Secure Boot status.
 ///
-/// Using PowerShell lets us tap into WMI/CIM and native Windows modules
-/// (BitLocker, SecureBoot) without pulling in heavy COM crates. Each section is
-/// wrapped in its own try/catch so a failure in one area does not mask the
-/// others.
+/// BitLocker detection is layered because the BitLocker PowerShell module is
+/// Pro/Enterprise-only while most customers run Windows Home with Device
+/// Encryption:
+///   1. Get-BitLockerVolume (Pro/Enterprise)
+///   2. WMI Win32_EncryptableVolume::GetProtectionStatus (locale-independent)
+///   3. manage-bde -status C: output parsing (English output)
+/// If all three fail, protectionStatus stays -1 and the install refuses —
+/// a refusal is a support ticket, not a lost disk.
 fn run_powershell_summary() -> Result<PsSummary, String> {
     let script = r#"
 $result = @{
@@ -83,13 +82,38 @@ try {
     $result.errors += ("specs:" + $_.Exception.Message)
 }
 
+# --- BitLocker / Device Encryption (layered, Home-SKU safe) ---
 try {
     $bl = Get-BitLockerVolume -MountPoint C: -ErrorAction Stop
     $result.protectionStatus = [int]$bl.ProtectionStatus
 } catch {
-    # BitLocker module may be missing on Windows Home; treat as indeterminate.
-    $result.protectionStatus = -1
-    $result.errors += ("bitlocker:" + $_.Exception.Message)
+    # BitLocker module missing -> likely Windows Home. Try WMI next.
+    try {
+        $vol = Get-CimInstance -Namespace 'root\cimv2\security\microsoftvolumeencryption' `
+            -ClassName Win32_EncryptableVolume -Filter "DriveLetter='C:'" -ErrorAction Stop
+        $st = Invoke-CimMethod -InputObject $vol -MethodName GetProtectionStatus -ErrorAction Stop
+        $result.protectionStatus = [int]$st.ProtectionStatus
+    } catch {
+        # Last resort: manage-bde ships on Home. Output is localized, so this
+        # only recognizes English strings; anything else refuses safely.
+        try {
+            $mbde = (manage-bde -status C: 2>$null) -join "`n"
+            if ($mbde -match 'Protection Status:\s*Protection On') {
+                $result.protectionStatus = 1
+            } elseif ($mbde -match 'Protection Status:\s*Protection Off') {
+                if ($mbde -match 'Conversion Status:\s*Fully Decrypted') {
+                    $result.protectionStatus = 0
+                } else {
+                    # Encrypted but protection suspended (or conversion running).
+                    $result.protectionStatus = 2
+                }
+            } else {
+                $result.errors += "bitlocker: unrecognized manage-bde output (localized OS?)"
+            }
+        } catch {
+            $result.errors += ("bitlocker:" + $_.Exception.Message)
+        }
+    }
 }
 
 try {
@@ -106,8 +130,10 @@ try {
 }
 
 try {
-    $physical = Get-PhysicalDisk
-    $result.diskCount = $physical.Count
+    # USB drives are excluded: a plugged-in flash stick must not read as
+    # a multi-disk system.
+    $physical = Get-PhysicalDisk | Where-Object { $_.BusType -ne 'USB' }
+    $result.diskCount = @($physical).Count
     if ($result.diskCount -gt 1) {
         $result.errors += ("multi-disk: " + $result.diskCount + " physical disks detected")
     }
@@ -150,7 +176,7 @@ fn bitlocker_description(status: i32) -> &'static str {
     match status {
         0 => "Off",
         1 => "On (encrypted and protected)",
-        2 => "Unknown",
+        2 => "Unknown / suspended",
         -1 => "Could not be determined",
         _ => "Unexpected status",
     }
@@ -165,14 +191,10 @@ fn secure_boot_description(status: Option<bool>) -> String {
 }
 
 /// Tauri command exposed to the frontend.
-///
-/// Runs pre-flight checks, writes the install payload to a temporary JSON file
-/// on success, and returns any failure as a plain string so React can render it.
 #[tauri::command]
 pub fn run_preflight_checks(payload: InstallState) -> Result<(), String> {
     let summary = run_powershell_summary()?;
 
-    // Hard gate: the installer needs at least 40 GB free on C:.
     if summary.free_space_gb < MIN_FREE_GB {
         return Err(format!(
             "Insufficient free space on C: drive. Found {:.2} GB, need at least {} GB.",
@@ -180,8 +202,6 @@ pub fn run_preflight_checks(payload: InstallState) -> Result<(), String> {
         ));
     }
 
-    // Fail-safe gates: any unreadable WMI value or configuration we do not
-    // explicitly recognize must refuse rather than proceed.
     if summary.total_ram_gb == 0.0 || summary.cpu_name.trim().is_empty() {
         return Err(
             "System information could not be read (WMI/CIM). This configuration is not supported yet."
@@ -210,8 +230,6 @@ pub fn run_preflight_checks(payload: InstallState) -> Result<(), String> {
         ));
     }
 
-    // Print a summary for the developer console. The password is intentionally
-    // not logged here.
     println!(
         "Pre-flight summary — Free space: {:.2} GB | RAM: {:.2} GB | CPU: {} | BitLocker: {} ({}) | Secure Boot: {} | Disks: {} | Partition style: {}",
         summary.free_space_gb,
@@ -224,10 +242,9 @@ pub fn run_preflight_checks(payload: InstallState) -> Result<(), String> {
         summary.partition_style
     );
 
-    // Serialize payload and write to %TEMP%\install-config.json.
-    // NOTE: The password is currently stored in plaintext. This is acceptable
-    // for a local installer prototype, but should be reconsidered before any
-    // production release.
+    // NOTE: password is stored in plaintext in %TEMP%. Acceptable for the
+    // 48-hour test window; before public launch, restrict the file ACL or
+    // delete it once staging has consumed it.
     let json = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("Failed to serialize install state: {e}"))?;
 

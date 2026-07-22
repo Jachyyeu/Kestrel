@@ -2,21 +2,18 @@ use std::process::Command;
 
 /**
  * Minimum amount of space to leave on the C: drive after shrinking (in bytes).
- * A small safety margin prevents the partition from being resized to the edge
- * of the filesystem.
  */
 const MIN_RESIDUAL_GB: u64 = 5;
 
 /**
  * Shrink the Windows C: drive by `allocate_gb` gigabytes.
  *
- * The app must already be running with Administrator privileges (enforced by
- * the embedded UAC manifest). This command queries the current partition size,
- * validates that enough space remains, and invokes `Resize-Partition`.
- *
- * NOTE: This is destructive system-level operations. In a production build you
- * should add additional guards (backups, chkdsk, volume shrink preparation,
- * and undo logic) before running this on a user machine.
+ * BitLocker handling is SKU-aware:
+ * - Pro/Enterprise: Get-BitLockerVolume + Suspend/Resume-BitLocker.
+ * - Home (Device Encryption): the BitLocker PS module is absent, so
+ *   protection state is read via WMI and suspended with
+ *   `manage-bde -protectors -disable C:` (resumed with `-enable`).
+ * If suspension fails on any path, the script throws BEFORE resizing.
  */
 #[tauri::command]
 pub fn shrink_c_drive(allocate_gb: u64) -> Result<(), String> {
@@ -24,27 +21,36 @@ pub fn shrink_c_drive(allocate_gb: u64) -> Result<(), String> {
         return Err("Allocate size must be greater than 0 GB".to_string());
     }
 
-    // PowerShell script:
-    // 1. Convert requested GB to bytes.
-    // 2. Read the current C: partition size.
-    // 3. Verify we are not shrinking beyond the safety margin.
-    // 4. Resize the partition to (current - allocate).
-    //
-    // Curly braces are doubled because this string is passed to Rust's format!
-    // macro; the resulting script sent to PowerShell contains single braces.
+    // Curly braces are doubled for Rust's format! macro.
     let script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
 $allocateBytes = [int64]{allocate_gb} * 1GB
 $minResidualBytes = [int64]{min_residual} * 1GB
-$suspendedBitLocker = $false
+$suspended = $false
+$usedManageBde = $false
 
 try {{
-    # BitLocker must be suspended before resizing an encrypted volume.
+    # --- Suspend disk encryption (SKU-aware) ---
     $bl = Get-BitLockerVolume -MountPoint C: -ErrorAction SilentlyContinue
     if ($bl -and $bl.ProtectionStatus -eq 1) {{
         Suspend-BitLocker -MountPoint C: -RebootCount 0
-        $suspendedBitLocker = $true
+        $suspended = $true
+    }} elseif (-not $bl) {{
+        # Windows Home: no BitLocker module. Check Device Encryption via WMI.
+        $vol = Get-CimInstance -Namespace 'root\cimv2\security\microsoftvolumeencryption' `
+            -ClassName Win32_EncryptableVolume -Filter "DriveLetter='C:'" -ErrorAction SilentlyContinue
+        if ($vol) {{
+            $st = Invoke-CimMethod -InputObject $vol -MethodName GetProtectionStatus -ErrorAction SilentlyContinue
+            if ($st -and $st.ProtectionStatus -eq 1) {{
+                manage-bde -protectors -disable C: | Out-Null
+                if ($LASTEXITCODE -ne 0) {{
+                    throw "manage-bde suspend failed (exit $LASTEXITCODE). Refusing to resize an encrypted volume."
+                }}
+                $suspended = $true
+                $usedManageBde = $true
+            }}
+        }}
     }}
 
     $partition = Get-Partition -DriveLetter C
@@ -58,13 +64,20 @@ try {{
     $newSize = $currentSize - $allocateBytes
     Resize-Partition -DriveLetter C -Size $newSize
 
-    if ($suspendedBitLocker) {{
-        Resume-BitLocker -MountPoint C:
+    if ($suspended) {{
+        if ($usedManageBde) {{
+            manage-bde -protectors -enable C: | Out-Null
+        }} else {{
+            Resume-BitLocker -MountPoint C:
+        }}
     }}
 }} catch {{
-    # Always try to re-enable BitLocker if we suspended it, even on failure.
-    if ($suspendedBitLocker) {{
-        Resume-BitLocker -MountPoint C: -ErrorAction SilentlyContinue
+    if ($suspended) {{
+        if ($usedManageBde) {{
+            manage-bde -protectors -enable C: | Out-Null
+        }} else {{
+            Resume-BitLocker -MountPoint C: -ErrorAction SilentlyContinue
+        }}
     }}
     throw
 }}
