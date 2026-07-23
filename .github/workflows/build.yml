@@ -28,6 +28,9 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Run pre-reboot integration test
+        run: cargo test --manifest-path src-tauri/Cargo.toml --features integration-test
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:

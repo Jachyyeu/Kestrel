@@ -277,7 +277,7 @@ fn push_dir(buf: &mut Vec<u8>, path: &str) {
     push_entry(buf, path, 0o040755, &[]);
 }
 
-fn build_autorun_archive() -> Vec<u8> {
+pub fn build_autorun_archive() -> Vec<u8> {
     let mut buf = Vec::new();
     push_dir(&mut buf, "lib");
     push_dir(&mut buf, "lib/dracut");

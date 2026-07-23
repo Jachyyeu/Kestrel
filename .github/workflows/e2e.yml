@@ -1,0 +1,53 @@
+name: E2E
+
+# Full end-to-end install test in QEMU: builds a replica of the target
+# machine's disk, boots the staged Fedora installer, and fails unless the
+# pipeline completes and the disk contains a real Kinoite deployment.
+# Manual trigger — it takes ~40-90 minutes.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install QEMU + disk tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-system-x86 ovmf qemu-utils gdisk dosfstools ntfs-3g libarchive-tools cpio curl
+
+      - name: Enable KVM
+        run: |
+          sudo modprobe kvm kvm_intel 2>/dev/null || sudo modprobe kvm kvm_amd
+          ls -l /dev/kvm
+
+      - name: Download Fedora 44 KDE Live ISO
+        run: |
+          curl -sL -o fedora-kde.iso "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/KDE/x86_64/iso/Fedora-KDE-Desktop-Live-44-1.7.x86_64.iso"
+
+      - name: Build autorun archive (same code stage.rs ships)
+        run: |
+          rustc -O tools/emit_autorun.rs -o emit_autorun
+          ./emit_autorun autorun.cpio
+
+      - name: Build replica target disk
+        run: |
+          chmod +x tools/build-test-disk.sh
+          sudo tools/build-test-disk.sh fedora-kde.iso autorun.cpio target-test.qcow2
+
+      - name: Run the end-to-end test
+        run: |
+          sudo python3 tools/e2e-watch.py
+
+      - name: Upload serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-serial-log
+          path: e2e-serial.log
+          retention-days: 14
