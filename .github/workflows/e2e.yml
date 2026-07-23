@@ -19,7 +19,7 @@ jobs:
       - name: Install QEMU + disk tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q qemu-system-x86 ovmf qemu-utils gdisk dosfstools ntfs-3g libarchive-tools cpio curl
+          sudo apt-get install -y -q qemu-system-x86 ovmf qemu-utils gdisk dosfstools ntfs-3g libarchive-tools cpio curl mtools
 
       - name: Enable KVM
         run: |
