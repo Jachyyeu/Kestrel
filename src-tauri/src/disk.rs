@@ -5,6 +5,10 @@ use std::process::Command;
  */
 const MIN_RESIDUAL_GB: u64 = 5;
 
+fn integration_test_mode() -> bool {
+    cfg!(feature = "integration-test")
+}
+
 /**
  * Shrink the Windows C: drive by `allocate_gb` gigabytes.
  *
@@ -19,6 +23,11 @@ const MIN_RESIDUAL_GB: u64 = 5;
 pub fn shrink_c_drive(allocate_gb: u64) -> Result<(), String> {
     if allocate_gb == 0 {
         return Err("Allocate size must be greater than 0 GB".to_string());
+    }
+
+    if integration_test_mode() {
+        println!("INTEGRATION TEST MODE: skipping C: drive shrink");
+        return Ok(());
     }
 
     // Curly braces are doubled for Rust's format! macro.

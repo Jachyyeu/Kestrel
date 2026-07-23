@@ -12,11 +12,31 @@ use std::process::Command;
  *
  * In debug builds the BCD/reboot steps are intercepted.
  */
+
+fn integration_test_mode() -> bool {
+    cfg!(feature = "integration-test")
+}
+
 #[tauri::command]
 pub fn finalize_and_stage() -> Result<(), String> {
     // 1. Gather runtime hardware/network data.
-    let (ssid, password) = wifi::scrape_wifi_credentials()?;
-    let gpu_vendor = hardware::detect_gpu()?;
+    let (ssid, password) = if integration_test_mode() {
+        wifi::scrape_wifi_credentials().unwrap_or_else(|e| {
+            println!("INTEGRATION TEST MODE: Wi-Fi scrape failed ({e}); using empty credentials");
+            (None, None)
+        })
+    } else {
+        wifi::scrape_wifi_credentials()?
+    };
+
+    let gpu_vendor = if integration_test_mode() {
+        hardware::detect_gpu().unwrap_or_else(|e| {
+            println!("INTEGRATION TEST MODE: GPU detection failed ({e}); using Unknown");
+            "Unknown".to_string()
+        })
+    } else {
+        hardware::detect_gpu()?
+    };
 
     println!("Collected staging data — SSID: {:?}, GPU: {}", ssid, gpu_vendor);
 
@@ -57,6 +77,11 @@ pub fn finalize_and_stage() -> Result<(), String> {
 fn stage_bcd_reboot(staging_letter: &str) -> Result<(), String> {
     if cfg!(debug_assertions) {
         println!("DEBUG BUILD: staging prepared; BCD handoff and reboot intercepted.");
+        return Ok(());
+    }
+
+    if integration_test_mode() {
+        println!("INTEGRATION TEST MODE: BCD handoff and reboot intercepted.");
         return Ok(());
     }
 

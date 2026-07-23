@@ -7,6 +7,13 @@ mod stage;
 mod staging;
 mod wifi;
 
+// Re-export the pre-reboot orchestration surface so integration tests can
+// exercise the full flow without going through the Tauri runtime.
+pub use disk::shrink_c_drive;
+pub use download::download_payload_to;
+pub use preflight::{run_preflight_checks, Credentials, InstallState};
+pub use staging::finalize_and_stage;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

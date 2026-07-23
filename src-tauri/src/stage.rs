@@ -77,6 +77,25 @@ KESTREL_EOF
 ln -sf ../kestrel-setup.service "$NEWROOT/etc/systemd/system/multi-user.target.wants/kestrel-setup.service"
 "#;
 
+fn integration_test_mode() -> bool {
+    cfg!(feature = "integration-test")
+}
+
+/// Returns the root path used for staging files. In integration-test mode this
+/// is a temp directory so no real partition is created; in production it is the
+/// assigned staging drive letter.
+fn staging_root() -> PathBuf {
+    if integration_test_mode() {
+        std::env::temp_dir().join("kestrel-staging-test")
+    } else {
+        PathBuf::from(format!("{DRIVE_LETTER}:\\"))
+    }
+}
+
+fn staging_file(rel: &str) -> PathBuf {
+    staging_root().join(rel)
+}
+
 /**
  * Prepare the staging partition from the downloaded ISO.
  * Returns the drive letter assigned to the staging partition so the BCD
@@ -91,11 +110,23 @@ pub fn prepare_staging(iso_path: &Path, config_path: &Path) -> Result<String, St
         ));
     }
 
-    println!("Creating staging partition at the end of the freed gap");
-    create_staging_partition()?;
+    if integration_test_mode() {
+        println!("INTEGRATION TEST MODE: preparing staging in {}", staging_root().display());
+        // Clean any previous test run so the assertions are deterministic.
+        let _ = std::fs::remove_dir_all(&staging_root());
+        std::fs::create_dir_all(staging_file("EFI\\BOOT"))
+            .map_err(|e| format!("Failed to create test staging tree: {e}"))?;
+        std::fs::create_dir_all(staging_file("boot"))
+            .map_err(|e| format!("Failed to create test staging tree: {e}"))?;
+        std::fs::create_dir_all(staging_file("LiveOS"))
+            .map_err(|e| format!("Failed to create test staging tree: {e}"))?;
+    } else {
+        println!("Creating staging partition at the end of the freed gap");
+        create_staging_partition()?;
 
-    println!("Extracting boot files from the ISO onto the staging partition");
-    extract_iso_contents(iso_path)?;
+        println!("Extracting boot files from the ISO onto the staging partition");
+        extract_iso_contents(iso_path)?;
+    }
 
     println!("Appending Kestrel autorun to the initramfs");
     append_autorun_to_initrd(&staging_file("boot\\initrd.img"))?;
@@ -112,14 +143,13 @@ pub fn prepare_staging(iso_path: &Path, config_path: &Path) -> Result<String, St
 
 /** Remove the temporary drive letter (BCD has already resolved it). */
 pub fn remove_drive_letter() {
+    if integration_test_mode() {
+        return;
+    }
     let script = format!(
         "Remove-PartitionAccessPath -DiskNumber (Get-Partition -DriveLetter {DRIVE_LETTER}).DiskNumber -PartitionNumber (Get-Partition -DriveLetter {DRIVE_LETTER}).PartitionNumber -AccessPath {DRIVE_LETTER}:\\"
     );
     let _ = run_powershell(&script); // best-effort
-}
-
-fn staging_file(rel: &str) -> PathBuf {
-    PathBuf::from(format!("{DRIVE_LETTER}:\\{rel}"))
 }
 
 /** PowerShell: create + format + letter the staging partition at gap end. */
@@ -259,6 +289,11 @@ fn build_autorun_archive() -> Vec<u8> {
 }
 
 fn append_autorun_to_initrd(initrd: &Path) -> Result<(), String> {
+    if integration_test_mode() && !initrd.exists() {
+        // The dummy ISO has no initrd to append to; create a minimal file.
+        std::fs::write(initrd, b"KESTREL-TEST-INITRD")
+            .map_err(|e| format!("Failed to write dummy initrd {}: {e}", initrd.display()))?;
+    }
     let mut bytes =
         std::fs::read(initrd).map_err(|e| format!("Failed to read {}: {e}", initrd.display()))?;
     bytes.extend_from_slice(&build_autorun_archive());

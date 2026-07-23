@@ -17,6 +17,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+default = []
+# When enabled, destructive / hardware-dependent operations are stubbed so the
+# pre-reboot flow can be exercised in `cargo test` without resizing disks,
+# downloading multi-gigabyte ISOs, or modifying the BCD store.
+integration-test = []
+
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
@@ -25,6 +32,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-stripe = { version = "0.41", default-features = false, features = ["checkout", "runtime-tokio-hyper-rustls"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-tokio = { version = "1", features = ["fs", "io-util"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt"] }
 futures-util = "0.3"
-

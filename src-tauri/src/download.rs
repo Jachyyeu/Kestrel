@@ -1,4 +1,5 @@
 use futures_util::StreamExt;
+use std::path::Path;
 use std::process::Command;
 use tauri::Emitter;
 use tokio::io::AsyncWriteExt;
@@ -19,18 +20,40 @@ const DEFAULT_PAYLOAD_URL: &str =
 const PAYLOAD_SHA256: &str =
     "c8295961d4c41adbf785a31a17c21a971d3b7415fda72dcad0c11c49577bf03a";
 
+/// Dummy ISO contents used by the integration-test feature. The staging step
+/// only checks that the file exists, so a tiny marker file is enough to
+/// exercise the flow without downloading ~4 GB.
+const DUMMY_ISO_CONTENTS: &[u8] = b"KESTREL-INTEGRATION-TEST-ISO";
+
 pub fn payload_url() -> &'static str {
     option_env!("KESTREL_PAYLOAD_URL").unwrap_or(DEFAULT_PAYLOAD_URL)
 }
 
+fn integration_test_mode() -> bool {
+    cfg!(feature = "integration-test")
+}
+
 /**
- * Download the Fedora Live ISO payload into the system temp directory,
- * streaming to disk with progress events, then verify the SHA256.
+ * Download the Fedora Live ISO payload into `dest`, streaming to disk with
+ * progress callbacks, then verify the SHA256.
+ *
+ * The progress callback receives `(downloaded, total)` byte counts and can
+ * forward them to a Tauri frontend, a test harness, or a no-op.
  */
-#[tauri::command]
-pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn download_payload_to<F>(dest: &Path, mut on_progress: F) -> Result<String, String>
+where
+    F: FnMut(u64, u64),
+{
+    if integration_test_mode() {
+        println!("INTEGRATION TEST MODE: writing dummy ISO to {}", dest.display());
+        tokio::fs::write(dest, DUMMY_ISO_CONTENTS)
+            .await
+            .map_err(|e| format!("Failed to write dummy ISO {}: {e}", dest.display()))?;
+        on_progress(DUMMY_ISO_CONTENTS.len() as u64, DUMMY_ISO_CONTENTS.len() as u64);
+        return Ok(dest.to_string_lossy().into_owned());
+    }
+
     let url = payload_url();
-    let dest = std::env::temp_dir().join("kestrel-installer.iso");
 
     let response = reqwest::get(url)
         .await
@@ -44,7 +67,7 @@ pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
     }
 
     let total = response.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(&dest)
+    let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
 
@@ -57,11 +80,7 @@ pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
             .await
             .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
         downloaded += chunk.len() as u64;
-
-        let _ = app.emit(
-            "payload-download-progress",
-            serde_json::json!({ "downloaded": downloaded, "total": total }),
-        );
+        on_progress(downloaded, total);
     }
 
     file.flush()
@@ -83,11 +102,27 @@ pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
         .trim()
         .to_lowercase();
     if actual != PAYLOAD_SHA256 {
-        let _ = std::fs::remove_file(&dest);
+        let _ = tokio::fs::remove_file(dest).await;
         return Err(format!(
             "Payload checksum mismatch (got {actual}); deleted the file. Retry the download."
         ));
     }
 
     Ok(dest.to_string_lossy().into_owned())
+}
+
+/**
+ * Download the Fedora Live ISO payload into the system temp directory,
+ * streaming to disk with progress events, then verify the SHA256.
+ */
+#[tauri::command]
+pub async fn download_payload(app: tauri::AppHandle) -> Result<String, String> {
+    let dest = std::env::temp_dir().join("kestrel-installer.iso");
+    download_payload_to(&dest, |downloaded, total| {
+        let _ = app.emit(
+            "payload-download-progress",
+            serde_json::json!({ "downloaded": downloaded, "total": total }),
+        );
+    })
+    .await
 }

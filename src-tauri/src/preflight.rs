@@ -42,6 +42,13 @@ struct PsSummary {
     errors: Vec<String>,
 }
 
+/// True when the `integration-test` Cargo feature is enabled. This stubs out
+/// destructive or environment-dependent steps so the whole pre-reboot flow can
+/// run in `cargo test` on any machine.
+fn integration_test_mode() -> bool {
+    cfg!(feature = "integration-test")
+}
+
 /// Runs a single combined PowerShell script that gathers disk space, system
 /// specs, BitLocker/Device-Encryption status, and Secure Boot status.
 ///
@@ -195,39 +202,43 @@ fn secure_boot_description(status: Option<bool>) -> String {
 pub fn run_preflight_checks(payload: InstallState) -> Result<(), String> {
     let summary = run_powershell_summary()?;
 
-    if summary.free_space_gb < MIN_FREE_GB {
-        return Err(format!(
-            "Insufficient free space on C: drive. Found {:.2} GB, need at least {} GB.",
-            summary.free_space_gb, MIN_FREE_GB
-        ));
-    }
+    if integration_test_mode() {
+        println!("INTEGRATION TEST MODE: skipping strict preflight gate");
+    } else {
+        if summary.free_space_gb < MIN_FREE_GB {
+            return Err(format!(
+                "Insufficient free space on C: drive. Found {:.2} GB, need at least {} GB.",
+                summary.free_space_gb, MIN_FREE_GB
+            ));
+        }
 
-    if summary.total_ram_gb == 0.0 || summary.cpu_name.trim().is_empty() {
-        return Err(
-            "System information could not be read (WMI/CIM). This configuration is not supported yet."
-                .to_string(),
-        );
-    }
+        if summary.total_ram_gb == 0.0 || summary.cpu_name.trim().is_empty() {
+            return Err(
+                "System information could not be read (WMI/CIM). This configuration is not supported yet."
+                    .to_string(),
+            );
+        }
 
-    if summary.protection_status == -1 {
-        return Err(
-            "BitLocker state could not be determined. This configuration is not supported yet."
-                .to_string(),
-        );
-    }
+        if summary.protection_status == -1 {
+            return Err(
+                "BitLocker state could not be determined. This configuration is not supported yet."
+                    .to_string(),
+            );
+        }
 
-    if summary.secure_boot.is_none() {
-        return Err(
-            "Secure Boot status could not be determined. This configuration is not supported yet."
-                .to_string(),
-        );
-    }
+        if summary.secure_boot.is_none() {
+            return Err(
+                "Secure Boot status could not be determined. This configuration is not supported yet."
+                    .to_string(),
+            );
+        }
 
-    if !summary.errors.is_empty() {
-        return Err(format!(
-            "Unsupported configuration detected: {}. This configuration is not supported yet.",
-            summary.errors.join("; ")
-        ));
+        if !summary.errors.is_empty() {
+            return Err(format!(
+                "Unsupported configuration detected: {}. This configuration is not supported yet.",
+                summary.errors.join("; ")
+            ));
+        }
     }
 
     println!(
@@ -250,7 +261,7 @@ pub fn run_preflight_checks(payload: InstallState) -> Result<(), String> {
 
     let config_path = std::env::temp_dir().join("install-config.json");
     std::fs::write(&config_path, json)
-        .map_err(|e| format!("Failed to write {}: {e}", config_path.display()))?;
+        .map_err(|_e| format!("Failed to write {}", config_path.display()))?;
 
     println!("Install config written to {}", config_path.display());
 
